@@ -16,7 +16,7 @@ import datetime as _dt
 import pandas as pd
 import streamlit as st
 
-from form_builder import _q, get_conn, ENTIDAD_LABELS, _core_label
+from form_builder import _q, get_conn, ident, ENTIDAD_LABELS, _core_label
 
 # Base data entities you can build a download around (not catalogs / audit tables).
 BASE_ENTITIES = ["faena", "captura", "medicion", "faena_arte", "carnada",
@@ -101,10 +101,16 @@ def date_columns(table: str) -> list[str]:
 def catalog_rows(ref: str, namecol: str) -> list[dict]:
     """Rows of a catalog table for a filter multiselect (id + display name). ref/namecol
     come from catalog_parents() — schema-discovered, safe to quote."""
-    return _q(f'SELECT id::text AS id, "{namecol}" AS nombre FROM public."{ref}" ORDER BY 2')
+    return _q(f'SELECT id::text AS id, {ident(namecol)} AS nombre FROM public.{ident(ref)} ORDER BY 2')
 
 
 _SORT_DIR = {"Más recientes primero": "DESC", "Más antiguas primero": "ASC"}
+
+
+def _alias(label: str) -> str:
+    """Quote an output-column alias. Aliases are display labels (spaces, accents),
+    so they can't go through ident(); doubling the quote is the SQL-standard escape."""
+    return '"' + str(label).replace('"', '""') + '"'
 
 
 def _table_columns(table: str, alias: str, prefix: str, show_ids: bool, ai: int):
@@ -115,14 +121,14 @@ def _table_columns(table: str, alias: str, prefix: str, show_ids: bool, ai: int)
     for col in columns_of(table):
         if col in pmap:
             p = pmap[col]; a = f"j{ai}"; ai += 1
-            joins.append(f'LEFT JOIN public."{p["ref"]}" {a} ON {a}.id = {alias}."{col}"')
-            sel.append(f'{a}."{p["namecol"]}" AS "{prefix}{p["label"]}"')
+            joins.append(f'LEFT JOIN public.{ident(p["ref"])} {a} ON {a}.id = {alias}.{ident(col)}')
+            sel.append(f'{a}.{ident(p["namecol"])} AS {_alias(prefix + p["label"])}')
             if show_ids:
-                sel.append(f'{alias}."{col}" AS "{prefix}{col}"')
+                sel.append(f'{alias}.{ident(col)} AS {_alias(prefix + col)}')
         elif prefix:
-            sel.append(f'{alias}."{col}" AS "{prefix}{col}"')
+            sel.append(f'{alias}.{ident(col)} AS {_alias(prefix + col)}')
         else:
-            sel.append(f'{alias}."{col}"')   # base column keeps its natural name
+            sel.append(f'{alias}.{ident(col)}')   # base column keeps its natural name
     return sel, joins, ai
 
 
@@ -130,47 +136,64 @@ def build_query(base: str, children: list[dict], show_ids: bool, limit: int,
                 sort_col: str | None = None, sort_dir: str | None = None,
                 filtros: dict | None = None) -> tuple[str, list]:
     """Assemble the SQL + params. Catalog FK ids resolve to names by default (raw ids
-    only when show_ids). All identifiers come from schema discovery (safe to quote);
-    filter values are parameterized."""
+    only when show_ids). Identifiers come from schema discovery, and are additionally
+    (a) checked against that discovery here — the spec may have been restored from a
+    saved query (`consulta_export.config`, shareable between users) — and (b) quoted
+    through ident(), which rejects anything that is not a plain identifier. Filter
+    values are parameterized."""
+    if base not in BASE_ENTITIES:
+        raise ValueError(f"tabla principal no permitida: {base!r}")
+    allowed_children = {c["table"]: c["fk_col"] for c in child_relations(base)}
     sel, bjoins, ai = _table_columns(base, "b", "", show_ids, 0)
-    frm = [f'public."{base}" b'] + bjoins
+    frm = [f'public.{ident(base)} b'] + bjoins
     si = 0
     for ch in children:
+        if allowed_children.get(ch["table"]) != ch["fk_col"]:
+            raise ValueError(f"relación no permitida: {ch['table']!r}.{ch['fk_col']!r}")
+        t, fk = ident(ch["table"]), ident(ch["fk_col"])
         if ch["mode"] == "resumen":
             a = f"s{si}"; si += 1
-            gsel = [f'"{ch["fk_col"]}" AS bid', 'count(*) AS n']
+            gsel = [f'{fk} AS bid', 'count(*) AS n']
             if ch.get("sum_col"):
-                gsel.append(f'sum("{ch["sum_col"]}") AS s')
-            sub = f'(SELECT {", ".join(gsel)} FROM public."{ch["table"]}" GROUP BY "{ch["fk_col"]}") {a}'
+                if ch["sum_col"] not in columns_of(ch["table"], numeric_only=True):
+                    raise ValueError(f"columna de suma no permitida: {ch['sum_col']!r}")
+                gsel.append(f'sum({ident(ch["sum_col"])}) AS s')
+            sub = f'(SELECT {", ".join(gsel)} FROM public.{t} GROUP BY {fk}) {a}'
             frm.append(f'LEFT JOIN {sub} ON {a}.bid = b.id')
-            sel.append(f'{a}.n AS "n_{ch["label"]}"')
+            sel.append(f'{a}.n AS {_alias("n_" + ch["label"])}')
             if ch.get("sum_col"):
-                sel.append(f'{a}.s AS "{ch["label"]}_{ch["sum_col"]}"')
+                sel.append(f'{a}.s AS {_alias(ch["label"] + "_" + ch["sum_col"])}')
         else:  # detalle (expands rows) — at most one, enforced in the UI
-            frm.append(f'LEFT JOIN public."{ch["table"]}" d ON d."{ch["fk_col"]}" = b.id')
+            frm.append(f'LEFT JOIN public.{t} d ON d.{fk} = b.id')
             cmap = {p["fk_col"]: p for p in catalog_parents(ch["table"])}
+            valid_cols = set(columns_of(ch["table"]))
             for col in ch.get("columns", []):
+                if col not in valid_cols:
+                    raise ValueError(f"columna no permitida: {col!r}")
                 if col in cmap:
                     p = cmap[col]; a = f"j{ai}"; ai += 1
-                    frm.append(f'LEFT JOIN public."{p["ref"]}" {a} ON {a}.id = d."{col}"')
-                    sel.append(f'{a}."{p["namecol"]}" AS "{ch["label"]}_{p["label"]}"')
+                    frm.append(f'LEFT JOIN public.{ident(p["ref"])} {a} ON {a}.id = d.{ident(col)}')
+                    sel.append(f'{a}.{ident(p["namecol"])} AS {_alias(ch["label"] + "_" + p["label"])}')
                     if show_ids:
-                        sel.append(f'd."{col}" AS "{ch["label"]}_{col}"')
+                        sel.append(f'd.{ident(col)} AS {_alias(ch["label"] + "_" + col)}')
                 else:
-                    sel.append(f'd."{col}" AS "{ch["label"]}_{col}"')
+                    sel.append(f'd.{ident(col)} AS {_alias(ch["label"] + "_" + col)}')
     sql = f'SELECT {", ".join(sel)} FROM ' + " ".join(frm)
     params: list = []
     wh = []
+    filterable = {p["fk_col"] for p in catalog_parents(base)}
     for fk_col, ids in (filtros or {}).items():
         if ids:
-            # fk_col from catalog_parents() (schema discovery); values parameterized
-            wh.append(f'b."{fk_col}" = ANY(%s::uuid[])'); params.append(list(ids))
+            if fk_col not in filterable:
+                raise ValueError(f"filtro no permitido: {fk_col!r}")
+            wh.append(f'b.{ident(fk_col)} = ANY(%s::uuid[])'); params.append(list(ids))
     if wh:
         sql += " WHERE " + " AND ".join(wh)
     d = _SORT_DIR.get(sort_dir)
     if sort_col and d:
-        # sort_col comes from date_columns() (schema discovery) — safe to quote
-        sql += f' ORDER BY b."{sort_col}" {d} NULLS LAST'
+        if sort_col not in date_columns(base):
+            raise ValueError(f"columna de orden no permitida: {sort_col!r}")
+        sql += f' ORDER BY b.{ident(sort_col)} {d} NULLS LAST'
     if limit and limit > 0:
         sql += f" LIMIT {int(limit)}"
     return sql, params

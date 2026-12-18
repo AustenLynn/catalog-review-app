@@ -1,0 +1,82 @@
+# Security — dependency advisories + secret scanning. Deliberately NOT part of
+# the CI gate (ci.yml): a CVE published overnight must not block shipping an
+# unrelated fix, and Deploy keys only on CI. It runs on every push/PR so a new
+# finding is visible on the change that introduced it, and weekly so advisories
+# against unchanged pins still surface.
+#
+# No third-party actions, no paid licences, no tokens: both tools are run
+# directly (pip from PyPI pinned; gitleaks binary pinned + checksum-verified —
+# gitleaks-action needs a licence key for organisation repos).
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 13 * * 1"   # Mondays 13:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  pip-audit:
+    name: pip-audit (requirements.txt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PIP_AUDIT_VERSION: "2.10.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install "pip-audit==${PIP_AUDIT_VERSION}"
+      - name: Audit the pinned runtime set
+        # requirements.txt pins every package, so no resolution is needed
+        # (--no-deps --disable-pip): the audit is of exactly what the image installs.
+        # pip-audit exits 1 on any finding; the verdict is the gate's (next step).
+        run: |
+          pip-audit -r requirements.txt --no-deps --disable-pip \
+            --progress-spinner off -f json -o "$RUNNER_TEMP/audit.json" || true
+          test -s "$RUNNER_TEMP/audit.json"
+      - name: Gate — fail on findings that are not explicitly accepted
+        # scripts/pip_audit_accepted.json lists accepted pins with a reason and an
+        # expiry date; expired acceptances fail again.
+        run: python scripts/pip_audit_gate.py "$RUNNER_TEMP/audit.json"
+
+  secrets:
+    name: gitleaks (full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0            # scan every commit, not just the tip
+          persist-credentials: false
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan git history for secrets
+        # --redact: a finding is reported by file/commit/rule, never echoed into the
+        # (public) job log.
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner --exit-code 1 .'

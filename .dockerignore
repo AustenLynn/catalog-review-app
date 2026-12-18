@@ -1,5 +1,6 @@
 # Keep secrets and local state out of the build context (defense in depth — the
-# Dockerfile also COPYs only named files, never `.` ).
+# Dockerfile also COPYs only named files, never `.` ). Everything the image does
+# not need is listed so the context stays small (a local venv is ~500 MB).
 .env
 .env.*
 decisions/
@@ -8,7 +9,24 @@ __pycache__/
 *.pyo
 .git/
 .gitignore
+.github/
+.claude/
 .streamlit/secrets.toml
 *.md
 tests/
 test_*.py
+docs/
+scripts/
+infra/
+**/*.tfvars
+**/*.tfstate*
+**/.terraform/
+.venv*/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.dump
+*.pem
+*.key
+docker-compose*.yml
+Caddyfile

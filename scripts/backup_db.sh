@@ -57,6 +57,7 @@ SIZE=$(stat -c %s "$OUT")
 aws s3 cp "$OUT" "s3://$BACKUP_BUCKET/pg/$(basename "$OUT")" --only-show-errors
 
 # Local retention: newest 7 stay.
+# shellcheck disable=SC2012  # our own fixed-pattern names (prod_public_YYYY-MM-DD.dump) — ls -t is fine
 ls -1t "$BACKUP_DIR"/prod_public_*.dump 2>/dev/null | tail -n +8 | xargs -r rm --
 
 echo "backup_db: OK — $(basename "$OUT") ($SIZE bytes) uploaded to s3://$BACKUP_BUCKET/pg/"

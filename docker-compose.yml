@@ -11,6 +11,12 @@ services:
     image: pronatura-console:latest
     restart: unless-stopped
     env_file: .env            # DATABASE_URL / SUPABASE_* — never baked into the image
+    # Least privilege: the app runs as uid 10001 (see Dockerfile), needs no Linux
+    # capabilities, and must never gain any.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
       - decisions:/app/decisions   # persist dedup decisions across restarts
     expose:
@@ -21,6 +27,7 @@ services:
       test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
       interval: 30s
       timeout: 10s
+      start_period: 20s
       retries: 3
     logging:
       driver: json-file

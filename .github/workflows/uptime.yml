@@ -1,0 +1,117 @@
+# External uptime probe of the production console — the zero-infrastructure second layer.
+#
+# PRIMARY alarm (once applied): the Route 53 HTTPS health check + CloudWatch alarm + SNS
+# e-mail in infra/monitoring.tf. This workflow is the backup that needs no AWS at all:
+# when a probe fails the run fails, and alert-email.yml turns that into an e-mail and an
+# `incident` issue (and a "recovered" mail when it is green again).
+#
+# Caveats — see docs/AUTOMATION.md:
+#   * GitHub cron is best-effort: runs can start many minutes late or be dropped under
+#     load, and scheduled workflows are disabled after 60 days without repo activity.
+#   * Nothing here needs a secret; the job has no permissions and checks out no code.
+#
+# The display name must stay exactly `Uptime` (alert-email.yml listens for it).
+name: Uptime
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *" # every 15 min, off the busy top of the hour
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe console
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      CONSOLE_DOMAIN: ${{ vars.CONSOLE_DOMAIN }}
+      ATTEMPTS: "4" # a probe must fail this many times in a row before the run fails
+      RETRY_SLEEP: "25" # seconds between attempts
+      CERT_WARN_DAYS: "14" # ::warning:: below this
+      CERT_FAIL_DAYS: "7" # run fails below this (Caddy renews ~30 days before expiry, so this means renewal is broken)
+    steps:
+      - name: Check configuration
+        id: cfg
+        run: |
+          if [ -z "$CONSOLE_DOMAIN" ]; then
+            echo "::notice::Uptime probe skipped: repository variable CONSOLE_DOMAIN is not set yet (Settings → Secrets and variables → Actions → Variables)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A bare hostname only — no scheme, path, port, credentials or shell characters.
+          if ! grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$' <<<"$CONSOLE_DOMAIN"; then
+            echo "::error::CONSOLE_DOMAIN must be a bare hostname such as consola.example.org"
+            exit 1
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Probe /_stcore/health (expects body "ok")
+        if: steps.cfg.outputs.enabled == 'true'
+        run: |
+          set -u
+          url="https://${CONSOLE_DOMAIN}/_stcore/health"
+          for attempt in $(seq 1 "$ATTEMPTS"); do
+            body="$(curl --silent --show-error --fail --location --max-redirs 3 \
+              --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 "$url" 2>curl.err)" && rc=0 || rc=$?
+            if [ "$rc" -eq 0 ] && [ "$(printf '%s' "$body" | tr -d '[:space:]')" = "ok" ]; then
+              echo "health OK (attempt $attempt)"
+              exit 0
+            fi
+            echo "attempt $attempt/$ATTEMPTS failed: curl exit $rc — $(head -c 300 curl.err | tr '\n' ' ') body: $(printf '%s' "$body" | head -c 80 | tr -c '[:print:]' '?')"
+            if [ "$attempt" -lt "$ATTEMPTS" ]; then sleep "$RETRY_SLEEP"; fi
+          done
+          echo "::error::Console DOWN: $url did not answer \"ok\" in $ATTEMPTS attempts. See docs/RUNBOOK.md."
+          exit 1
+
+      - name: Probe /privacidad (privacy notice must be reachable)
+        if: ${{ !cancelled() && steps.cfg.outputs.enabled == 'true' }}
+        run: |
+          set -u
+          url="https://${CONSOLE_DOMAIN}/privacidad"
+          for attempt in $(seq 1 "$ATTEMPTS"); do
+            size="$(curl --silent --show-error --fail --location --max-redirs 3 \
+              --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 \
+              --output /dev/null --write-out '%{size_download}' "$url" 2>curl.err)" && rc=0 || rc=$?
+            if [ "$rc" -eq 0 ] && [ "${size:-0}" -ge 200 ]; then
+              echo "privacidad OK (attempt $attempt, ${size} bytes)"
+              exit 0
+            fi
+            echo "attempt $attempt/$ATTEMPTS failed: curl exit $rc, ${size:-0} bytes — $(head -c 300 curl.err | tr '\n' ' ')"
+            if [ "$attempt" -lt "$ATTEMPTS" ]; then sleep "$RETRY_SLEEP"; fi
+          done
+          echo "::error::$url is not reachable (HTTP error or empty page) after $ATTEMPTS attempts — the public privacy notice is down."
+          exit 1
+
+      - name: TLS certificate expiry
+        if: ${{ !cancelled() && steps.cfg.outputs.enabled == 'true' }}
+        run: |
+          set -u
+          end=""
+          for attempt in $(seq 1 "$ATTEMPTS"); do
+            end="$(echo | timeout 20 openssl s_client -servername "$CONSOLE_DOMAIN" -connect "${CONSOLE_DOMAIN}:443" 2>/dev/null |
+              openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)" || true
+            [ -n "$end" ] && break
+            echo "attempt $attempt/$ATTEMPTS: could not read the certificate"
+            if [ "$attempt" -lt "$ATTEMPTS" ]; then sleep "$RETRY_SLEEP"; fi
+          done
+          if [ -z "$end" ]; then
+            echo "::error::Could not read the TLS certificate of $CONSOLE_DOMAIN:443."
+            exit 1
+          fi
+          end_epoch="$(date -u -d "$end" +%s)"
+          days=$(((end_epoch - $(date -u +%s)) / 86400))
+          echo "certificate expires: $end ($days days left)"
+          echo "TLS certificate of \`$CONSOLE_DOMAIN\`: **$days days** left (expires $end)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$days" -lt "$CERT_FAIL_DAYS" ]; then
+            echo "::error::TLS certificate of $CONSOLE_DOMAIN expires in $days days (< $CERT_FAIL_DAYS). Caddy's automatic renewal is not working — see docs/RUNBOOK.md, \"Cert not provisioning\"."
+            exit 1
+          fi
+          if [ "$days" -lt "$CERT_WARN_DAYS" ]; then
+            echo "::warning::TLS certificate of $CONSOLE_DOMAIN expires in $days days (< $CERT_WARN_DAYS). Check \`docker compose logs caddy\` on the server."
+          fi

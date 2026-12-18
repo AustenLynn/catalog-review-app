@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
+import threading
 import unicodedata
 from pathlib import Path
 
@@ -30,6 +32,10 @@ try:
     import psycopg2
 except ImportError:  # surfaced in the UI if missing
     psycopg2 = None
+
+from console_config import dotenv_disabled
+
+log = logging.getLogger("console.db")
 
 BASE_DIR = Path(__file__).parent
 
@@ -138,9 +144,12 @@ def _core_label(key: str) -> str:
 # DB layer
 # =====================================================================
 def _dsn() -> str | None:
-    """DATABASE_URL from env or a .env (console dir, then the supabase repo)."""
+    """DATABASE_URL from env or a .env (console dir, then the supabase repo).
+    With CONSOLE_NO_DOTENV=1 only the process env counts (tests, containers)."""
     if os.environ.get("DATABASE_URL"):
         return os.environ["DATABASE_URL"]
+    if dotenv_disabled():
+        return None
     for p in (BASE_DIR / ".env",
               BASE_DIR.parent / "Planning" / "supabase" / ".env"):
         if p.exists():
@@ -151,8 +160,20 @@ def _dsn() -> str | None:
     return None
 
 
-@st.cache_resource(show_spinner=False)
-def get_conn():
+# TCP keepalives: Supabase's pooler (and any NAT in between) silently drops idle
+# connections. Keepalives keep the shared connection warm and make a dead peer
+# surface as an error within ~1 min instead of hanging a query forever.
+_CONNECT_KW = {"connect_timeout": 20, "keepalives": 1, "keepalives_idle": 30,
+               "keepalives_interval": 10, "keepalives_count": 3}
+
+_conn = None
+_conn_lock = threading.RLock()
+
+
+def new_conn():
+    """Open a fresh, private connection (autocommit ON). Callers that need a real
+    multi-statement transaction (import_writer) use their own connection so the
+    transaction never captures other sessions' statements on the shared one."""
     if psycopg2 is None:
         raise RuntimeError("psycopg2 no está instalado (pip install psycopg2-binary).")
     dsn = _dsn()
@@ -160,36 +181,110 @@ def get_conn():
         raise RuntimeError("DATABASE_URL no configurado (env o .env). Ver supabase/TODO.md.")
     if "sslmode=" not in dsn:
         dsn += ("&" if "?" in dsn else "?") + "sslmode=require"
-    conn = psycopg2.connect(dsn, connect_timeout=20)
+    conn = psycopg2.connect(dsn, **_CONNECT_KW)
     conn.autocommit = True
     return conn
 
 
+def get_conn():
+    """The process-wide shared connection (autocommit). Re-opened transparently
+    when it was closed — by us after a connection error (see _drop_conn) or by
+    the server: before this, one dropped connection broke every screen until the
+    container was restarted."""
+    global _conn
+    with _conn_lock:
+        if _conn is None or _conn.closed:
+            if _conn is not None:
+                log.warning("db: shared connection was closed — reconnecting")
+            _conn = new_conn()
+            log.info("db: connected")
+        return _conn
+
+
+def _drop_conn(conn) -> None:
+    """Forget a connection that just failed, so the next get_conn() reconnects."""
+    global _conn
+    with _conn_lock:
+        if _conn is conn:
+            _conn = None
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001 — already dead
+        pass
+
+
+def _is_conn_error(e: Exception) -> bool:
+    """True for a *lost-connection* error (not a SQL error). psycopg2 raises
+    OperationalError for both a dead socket and e.g. a statement timeout or
+    lock failure; only the former leaves the connection object closed."""
+    if psycopg2 is None:
+        return False
+    return isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError))
+
+
+def _is_read(sql: str) -> bool:
+    return sql.lstrip().lower().startswith("select")
+
+
+def _run(sql, args, fetch: bool):
+    """Execute on the shared connection. On a lost connection the dead handle is
+    dropped; a plain SELECT is then retried once on a fresh connection (safe —
+    idempotent). Writes are never auto-retried: the statement may have committed
+    before the link died, so the caller surfaces the error and the user retries."""
+    attempts = 2 if _is_read(sql) else 1
+    for attempt in range(attempts):
+        conn = get_conn()
+        try:
+            cur = conn.cursor()
+            # Pass params only when present: with an empty tuple psycopg2 still tries to
+            # interpolate literal '%' (e.g. LIKE 'cat\_%') and raises "tuple index out of range".
+            if args:
+                cur.execute(sql, args)
+            else:
+                cur.execute(sql)
+            out = None
+            if fetch:
+                rows = cur.fetchall()
+                cols = [c[0] for c in cur.description]
+                out = [dict(zip(cols, r)) for r in rows]
+            cur.close()
+            return out
+        except Exception as e:  # noqa: BLE001
+            if _is_conn_error(e) and conn.closed:
+                _drop_conn(conn)
+                if attempt + 1 < attempts:
+                    log.warning("db: connection lost (%s) — retrying read once",
+                                type(e).__name__)
+                    continue
+                log.error("db: connection lost (%s)", type(e).__name__)
+            raise
+
+
 def _q(sql, args=None):
-    cur = get_conn().cursor()
-    # Pass params only when present: with an empty tuple psycopg2 still tries to
-    # interpolate literal '%' (e.g. LIKE 'cat\_%') and raises "tuple index out of range".
-    if args:
-        cur.execute(sql, args)
-    else:
-        cur.execute(sql)
-    rows = cur.fetchall()
-    cols = [c[0] for c in cur.description]
-    cur.close()
-    return [dict(zip(cols, r)) for r in rows]
+    return _run(sql, args, fetch=True)
 
 
 def _exec(sql: str, args=()):
     """Write statement on the shared (autocommit) connection."""
-    cur = get_conn().cursor()
-    cur.execute(sql, args)
-    cur.close()
+    _run(sql, args, fetch=False)
 
 
-def _log(tabla: str, rid: str, accion: str, detalle: dict):
-    """cambio_catalogo audit row — every console write action records one.
-    Attributes the change to the logged-in admin (usuario_id + a «por» tag) when a
-    Streamlit session is present; falls back to NULL for non-UI callers (e.g. tests)."""
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def ident(name: str) -> str:
+    """Quote a table/column identifier for dynamic SQL, refusing anything that is
+    not a plain identifier. Identifiers in this console come from schema discovery
+    or code constants; this is the belt to that suspenders (a value that somehow
+    arrives from a saved config or widget state can never break out of the quotes)."""
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise ValueError(f"identificador SQL inválido: {name!r}")
+    return f'"{name}"'
+
+
+def _audit_row(tabla: str, rid: str, accion: str, detalle: dict) -> tuple:
+    """(sql, args) for one cambio_catalogo audit row, attributed to the logged-in
+    admin when a Streamlit session is present (NULL for scripts/tests)."""
     por = uid = None
     try:
         por = st.session_state.get("auth_nombre")
@@ -197,9 +292,21 @@ def _log(tabla: str, rid: str, accion: str, detalle: dict):
     except Exception:  # noqa: BLE001 — called outside a Streamlit run (scripts/tests)
         por = uid = None
     d = {**detalle, "por": por} if por else detalle
-    _exec("""INSERT INTO cambio_catalogo (tabla, registro_id, accion, detalle, usuario_id)
+    return ("""INSERT INTO cambio_catalogo (tabla, registro_id, accion, detalle, usuario_id)
              VALUES (%s,%s,%s,%s::jsonb,%s)""",
-          (tabla, rid, accion, json.dumps(d, ensure_ascii=False, default=str), uid))
+            (tabla, rid, accion, json.dumps(d, ensure_ascii=False, default=str), uid))
+
+
+def _log(tabla: str, rid: str, accion: str, detalle: dict, cur=None):
+    """cambio_catalogo audit row — every console write action records one.
+    Attributes the change to the logged-in admin (usuario_id + a «por» tag) when a
+    Streamlit session is present; falls back to NULL for non-UI callers (e.g. tests).
+    Pass `cur` to write the row inside the caller's own transaction."""
+    sql, args = _audit_row(tabla, rid, accion, detalle)
+    if cur is not None:
+        cur.execute(sql, args)
+    else:
+        _exec(sql, args)
 
 
 @st.cache_data(ttl=300, show_spinner=False)

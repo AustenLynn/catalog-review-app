@@ -1,7 +1,24 @@
-# CI: lint (ruff, correctness-only ruleset — see ruff.toml), DB-free unit tests,
-# a docker build check, and the integration suite (marker `db`) against a disposable
-# postgres:17 service seeded with tests/integration/*.sql — never against Supabase.
-# See docs/INTEGRATION_TESTS.md.
+# CI — the gate. Everything here must be green before a commit can be deployed:
+# the Deploy workflow is triggered by THIS workflow completing successfully on
+# `main` (workflow_run), and deploys exactly the commit that passed.
+#
+#   lint         ruff (correctness-only ruleset — see ruff.toml)
+#   test         DB-free unit suite (also: deploy.sh behaviour, app boot smoke)
+#   integration  full suite against a disposable postgres:17 service seeded with
+#                tests/integration/*.sql — never against Supabase
+#                (docs/INTEGRATION_TESTS.md)
+#   scripts      shellcheck on scripts/*.sh + actionlint on every workflow
+#   docker       Dockerfile checks, image build, compose + Caddyfile validation,
+#                and a container smoke test (non-root, every module imports,
+#                /_stcore/health answers with no database behind it)
+#   infra        terraform fmt + validate (no backend, no credentials)
+#   ci-ok        single required status for branch protection
+#
+# DO NOT RENAME this workflow: `name: CI` is what deploy.yml and the alerting
+# workflows key their `workflow_run` triggers on.
+#
+# Dependency/secret scanning lives in security.yml on purpose — a newly published
+# advisory must not block shipping an unrelated fix.
 name: CI
 
 on:
@@ -9,31 +26,63 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a PR cancels the superseded run. Runs on main are never
+  # cancelled: every main commit needs its own verdict (Deploy keys on it).
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Python minor: keep equal to the Dockerfile's `FROM python:X.Y-slim`.
+  PYTHON_VERSION: "3.12"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"   # matches the Dockerfile's python:3.12-slim
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
       - run: pip install -r requirements.txt -r requirements-dev.txt
-      - run: pytest -m "not db" -v
+      - name: Installed set is consistent
+        run: pip check
+      - name: Unit suite (no database)
+        run: pytest -m "not db" -v
+      - name: Alert script tests (.github/scripts, stdlib only)
+        run: python -B -m unittest discover -s .github/scripts -p "test_*.py"
 
   integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17
@@ -45,26 +94,166 @@ jobs:
           --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
       - run: pip install -r requirements.txt -r requirements-dev.txt
       - name: Full suite against an ephemeral schema (unit + db)
         env:
           # The harness DROPS and recreates this server's `public` schema.
+          # CI-only throwaway credentials of the service container above.
           INTEGRATION_DSN: postgresql://postgres:postgres@localhost:5432/postgres
         run: python scripts/_integration_db.py
 
-  docker:
-    runs-on: ubuntu-latest
+  scripts:
+    name: scripts (shellcheck + actionlint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: shellcheck scripts/*.sh
+        run: |
+          shellcheck --version
+          shellcheck scripts/*.sh
+      - name: bash syntax of the cloud-init template
+        # A Terraform template (${...} placeholders), so shellcheck can't read it;
+        # at least make sure nobody breaks its shell syntax.
+        run: bash -n infra/templates/user_data.sh.tpl
+      - name: Install actionlint (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+      - name: actionlint (all workflows)
+        run: '"$RUNNER_TEMP/actionlint" -color'
+
+  docker:
+    name: docker (build + container smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
+      - name: Dockerfile build checks
+        run: docker build --check .
+      - name: docker compose config is valid
+        run: |
+          cp .env.example .env
+          CONSOLE_DOMAIN=ci.example.org docker compose config --quiet
+      - name: Caddyfile is valid
+        run: |
+          docker run --rm -e CONSOLE_DOMAIN=ci.example.org \
+            -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$PWD/docs/legal:/srv/legal:ro" \
+            caddy:2 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Build image (no push)
         uses: docker/build-push-action@v6
         with:
           context: .
           push: false
+          load: true
+          tags: pronatura-console:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Every module imports inside the image
+        # Catches "module not copied into the image" / missing dependency
+        # (2ac0ad6, f13ab3b) — the class of bug a build alone never shows.
+        run: |
+          docker run --rm --network none \
+            -e SUPABASE_URL=http://127.0.0.1:9 -e SUPABASE_ANON_KEY=ci \
+            -e SUPABASE_SERVICE_ROLE_KEY=ci \
+            pronatura-console:ci python -c '
+          import importlib, pathlib
+          mods = sorted(p.stem for p in pathlib.Path("/app").glob("*.py"))
+          assert "app" in mods and "form_builder" in mods, mods
+          for m in mods:
+              importlib.import_module(m)
+          print("imported:", ", ".join(mods))
+          '
+      - name: Container smoke test (no database)
+        # /_stcore/health is served by the Streamlit server itself, before any
+        # script runs — so it must answer with dummy env and no reachable DB.
+        # Same confinement as docker-compose.yml (non-root, no capabilities).
+        run: |
+          set -euo pipefail
+          docker run -d --name console-smoke -p 127.0.0.1:8501:8501 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DATABASE_URL=postgresql://nobody:nothing@127.0.0.1:1/none \
+            -e SUPABASE_URL=http://127.0.0.1:9 -e SUPABASE_ANON_KEY=ci \
+            -e SUPABASE_SERVICE_ROLE_KEY=ci \
+            pronatura-console:ci
+          body="$(curl -fsS --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 \
+            http://127.0.0.1:8501/_stcore/health)"
+          echo "health: $body"
+          [ "$body" = "ok" ]
+          curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:8501/
+          uid="$(docker exec console-smoke id -u)"
+          echo "container uid: $uid"
+          [ "$uid" != "0" ]
+          docker exec console-smoke sh -c 'touch /app/decisions/.w && rm /app/decisions/.w'
+          # the HEALTHCHECK command itself must work inside the container
+          docker exec console-smoke curl -fsS http://localhost:8501/_stcore/health
+      - name: Container logs
+        if: always()
+        run: docker logs console-smoke 2>&1 | tail -n 100 || true
+
+  infra:
+    name: infra (terraform fmt + validate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Third-party action → pinned to a full commit SHA (v4.0.1).
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -diff infra
+      - name: terraform validate (infra, infra/bootstrap)
+        # -backend=false: no state, no AWS credentials, nothing is planned or applied.
+        run: |
+          set -euo pipefail
+          for dir in infra infra/bootstrap; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+  ci-ok:
+    # The one status to require in branch protection ("CI / ci-ok"): green only
+    # if every job above succeeded, so adding a job never needs a settings change.
+    name: ci-ok
+    if: always()
+    needs: [lint, test, integration, scripts, docker, infra]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: All CI jobs succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "::error::at least one CI job did not succeed ($RESULTS)"
+              exit 1
+            fi
+          done

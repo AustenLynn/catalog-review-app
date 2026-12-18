@@ -29,7 +29,9 @@ require_db()
 # --- fake a logged-in admin so _log attributes the change ---------------------
 ADMIN_UID = str(uuid.uuid4())
 import streamlit as st                       # noqa: E402
-st.session_state = {"auth_nombre": "ZZ Test Admin", "auth_uid": ADMIN_UID}
+_REAL_SESSION_STATE = st.session_state       # restored in the `finally` below — leaving the
+st.session_state = {"auth_nombre": "ZZ Test Admin", "auth_uid": ADMIN_UID}   # fake in place
+#                                              broke every later test that uses Streamlit
 
 from form_builder import _q, _exec           # noqa: E402
 from proposals_review import dependents_detail  # noqa: E402
@@ -99,7 +101,10 @@ try:
 
     print("TODOS LOS CHECKS PASAN")
 finally:
-    cleanup()
+    try:
+        cleanup()
+    finally:
+        st.session_state = _REAL_SESSION_STATE
 
 
 def test_db_module_ran():

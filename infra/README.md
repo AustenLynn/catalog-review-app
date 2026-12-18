@@ -56,11 +56,12 @@ owner decision, as are the items under *Decisions pending* below.
    provisions the Let's Encrypt cert on first boot (needs DNS already live).
 6. **First backup**: `sudo -u deploy /opt/console/app/scripts/backup_db.sh`,
    then check the object exists in the bucket.
-7. **GitHub CD secrets** (repo → Settings → Secrets, used by the deploy
-   workflow): `DEPLOY_HOST` = static IP, `DEPLOY_USER` = `deploy`,
-   `DEPLOY_SSH_KEY` = the private half of `var.ssh_public_key` (or better: a
-   second key pair minted only for CI — append its public key to
-   `/home/deploy/.ssh/authorized_keys`).
+7. **GitHub CD** — secrets `DEPLOY_HOST` = static IP, `DEPLOY_USER` = `deploy`,
+   `DEPLOY_SSH_KEY` = the private half of a key pair minted only for CI (append
+   its public key to `/home/deploy/.ssh/authorized_keys`), `DEPLOY_KNOWN_HOSTS`;
+   variables `CONSOLE_DOMAIN` and, last, `DEPLOY_ENABLED=true`. Exact steps,
+   the `production` environment and branch protection:
+   [`../docs/PRODUCTION_CHECKLIST.md`](../docs/PRODUCTION_CHECKLIST.md).
 
 ## Day-2
 

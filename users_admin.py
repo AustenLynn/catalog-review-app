@@ -11,7 +11,7 @@ from __future__ import annotations
 import requests
 import streamlit as st
 
-from form_builder import get_conn, _q, _log
+from form_builder import _q, _exec, _log
 from console_config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 
 ROLES = ["TECNICO", "ADMINISTRADOR", "ANALISTA"]
@@ -41,12 +41,6 @@ def create_auth_user(email: str, password: str) -> str:
             msg = r.text
         raise RuntimeError(f"{r.status_code}: {msg}")
     return r.json()["id"]
-
-
-def _exec(sql: str, args=()):
-    cur = get_conn().cursor()
-    cur.execute(sql, args)
-    cur.close()
 
 
 def create_tecnico(nombre: str) -> str:

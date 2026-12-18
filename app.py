@@ -1159,6 +1159,8 @@ def render_clusters(table: str, df: pd.DataFrame, name_col: str):
 # ---------------------------------------------------------------------------
 
 def main():
+    from console_log import setup_logging
+    setup_logging()
     st.set_page_config(
         page_title="Consola de monitoreo",
         page_icon="🐟",
@@ -1179,6 +1181,11 @@ def main():
                         unsafe_allow_html=True)
     from home import render_sidebar_nav, render_home
     mode = render_sidebar_nav(rol)
+    # Defense in depth: the nav already limits `mode` to the role's list, but the
+    # dispatch below is what actually opens admin-only screens — check here too.
+    from home import modes_for
+    if mode not in modes_for(rol):
+        st.session_state["console_mode"] = mode = "inicio"
     st.sidebar.divider()
     st.sidebar.caption(f"👤 {nombre} · {rol}")
     logout_button()

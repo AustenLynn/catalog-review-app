@@ -4,8 +4,23 @@
 [server]
 headless = true
 enableXsrfProtection = true
-enableCORS = false            # same-origin behind the reverse proxy
+# (No `enableCORS = false` here: Streamlit refuses that together with XSRF
+# protection and silently turns CORS protection back on, with a startup warning.
+# The default — protection on — is what we want: the console is same-origin
+# behind Caddy, which forwards the browser's Host header unchanged.)
 # baseUrlPath = "consola"     # uncomment ONLY if served on a subpath (tld/consola)
+fileWatcherType = "none"      # prod: the image is immutable, nothing to hot-reload
+runOnSave = false
+
+[client]
+# An unhandled exception shows a generic «ocurrió un error» box in the browser —
+# no exception type, message or traceback (they can carry SQL, hostnames, paths).
+# The full traceback still goes to stdout → `docker compose logs console`.
+showErrorDetails = "none"
+toolbarMode = "minimal"       # hide the developer menu (rerun / clear cache / settings)
+
+[logger]
+level = "info"
 
 [browser]
 gatherUsageStats = false
