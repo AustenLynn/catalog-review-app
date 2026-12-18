@@ -54,7 +54,7 @@ jsonschema-specifications==2025.9.1 # via jsonschema
 markupsafe==3.0.4                   # via jinja2
 narwhals==2.30.0                    # via altair
 packaging==26.4                     # via altair, streamlit
-pillow==12.3.0                      # via streamlit
+pillow==13.0.0                      # via streamlit
 protobuf==7.36.2                    # via streamlit
 pydeck==0.9.3                       # via streamlit
 python-dateutil==4.0.0              # via pandas
