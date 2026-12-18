@@ -1,55 +1,422 @@
-# Deploy to the production Lightsail box over SSH.
+# Deploy to the production Lightsail box over SSH — only ever the exact commit
+# whose CI run succeeded.
 #
-# Required repository secrets:
-#   DEPLOY_HOST         public IP or hostname of the Lightsail instance
-#   DEPLOY_USER         SSH user (e.g. ubuntu)
-#   DEPLOY_SSH_KEY      private key (PEM) of a deploy-only keypair; the public half
-#                       goes in ~/.ssh/authorized_keys on the instance
-#   DEPLOY_KNOWN_HOSTS  (optional but recommended) output of `ssh-keyscan <host>`;
-#                       without it the first connection trusts-on-first-use
+# How a deploy happens
+#   push to main ─▶ CI (ci.yml) ─ success ─▶ this workflow (workflow_run)
+#       preflight   decides WHAT to deploy (the CI run's head SHA), no secrets
+#       deploy      environment `production` (required reviewers = the manual
+#                   approval gate) → ssh → scripts/deploy.sh --ref <sha>
+#                   → public smoke check → automatic rollback if that fails
+#                   AND the box really is on the commit this run deployed
+#                   (deploy.sh exit codes 3/4 = "nothing changed" never roll back)
+#   A failed/cancelled CI run never starts a deploy job. Manual runs
+#   (workflow_dispatch) go through the same gate and must name a commit on main
+#   whose CI succeeded — or ask for a rollback.
 #
-# ⚠️ Manual approval: this job runs in the GitHub environment `production`.
-# In the repo settings (Settings → Environments → production) add a
-# "Required reviewers" protection rule — then every deploy (including the
-# automatic one on push to main) waits for a human approval.
+# Configuration (docs/PRODUCTION_CHECKLIST.md has the full list)
+#   Repository VARIABLES
+#     DEPLOY_ENABLED       "true" turns deploying on. Anything else: the run ends
+#                          green with a notice and never touches a secret — the
+#                          state of this repo until the infra exists.
+#     CONSOLE_DOMAIN       public hostname, e.g. consola.example.org — used for
+#                          the post-deploy smoke check (https://<it>/_stcore/health)
+#   SECRETS (preferably on the `production` environment, not repo-wide)
+#     DEPLOY_HOST          static IP / hostname of the Lightsail instance
+#     DEPLOY_USER          SSH user (`deploy`)
+#     DEPLOY_SSH_KEY       private key of a deploy-only keypair
+#     DEPLOY_KNOWN_HOSTS   output of `ssh-keyscan -t ed25519 <host>` (strongly
+#                          recommended; without it the first connection is
+#                          trust-on-first-use)
 #
 # We use plain ssh rather than a third-party SSH action on purpose: the deploy key
 # is the crown jewel of this workflow and marketplace actions add an unaudited
-# supply-chain hop around it.
+# supply-chain hop around it. This workflow uses no actions at all.
+#
+# DO NOT RENAME: `name: Deploy` is what the alerting workflows key on.
 name: Deploy
 
 on:
-  workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA on main to deploy (empty = current main). Its CI run must have succeeded."
+        required: false
+        type: string
+        default: ""
+      rollback:
+        description: "Roll back to the previously deployed commit instead of deploying"
+        required: false
+        type: boolean
+        default: false
 
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
+permissions: {}
+
+# Concurrency is set on the `deploy` JOB, not here: a workflow-level group is also
+# entered by runs that end up doing nothing (CI failed, DEPLOY_ENABLED off), and
+# such a no-op run would knock a real deploy out of the single "pending" slot.
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    environment: production
+  preflight:
+    name: preflight (what to deploy)
+    # workflow_run fires for EVERY completed CI run, including CI on pull requests
+    # from forks. Only a successful CI run of a push to this repo's own main may
+    # lead to a deploy.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read    # look up the CI run of a manually chosen commit
+      contents: read   # resolve / compare commits
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+      mode: ${{ steps.plan.outputs.mode }}
+      sha: ${{ steps.plan.outputs.sha }}
     steps:
-      - name: Deploy over SSH
+      - name: Decide what to deploy
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RUN_REF: ${{ github.ref }}
+          MAIN_SHA: ${{ github.sha }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_URL: ${{ github.event.workflow_run.html_url }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_ROLLBACK: ${{ inputs.rollback }}
+          DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
+        run: |
+          set -euo pipefail
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          fail() { echo "::error title=Deploy refused::$*"; exit 1; }
+
+          if [ "$DEPLOY_ENABLED" != "true" ]; then
+            echo "::notice title=Deploy skipped::Deploying is not enabled for this repository (repository variable DEPLOY_ENABLED is not 'true'). Nothing was deployed. See docs/PRODUCTION_CHECKLIST.md."
+            {
+              echo "### Deploy skipped — not configured"
+              echo "Repository variable \`DEPLOY_ENABLED\` is not \`true\`, so no deploy was attempted and no secret was read."
+              echo "Go-live steps: \`docs/PRODUCTION_CHECKLIST.md\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            out deploy false
+            exit 0
+          fi
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            [ "$RUN_REF" = "refs/heads/main" ] || fail "run this workflow from the main branch (got $RUN_REF)"
+            if [ "$INPUT_ROLLBACK" = "true" ]; then
+              out deploy true; out mode rollback; out sha ""
+              echo "### Manual rollback requested" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            ref="${INPUT_REF:-$MAIN_SHA}"
+            [[ "$ref" =~ ^[0-9a-fA-F]{7,40}$ ]] || fail "ref must be a commit SHA (7-40 hex characters)"
+            sha="$(gh api "repos/$REPO/commits/$ref" --jq .sha)" || fail "commit $ref not found"
+            # main must contain the commit: compare base=sha head=main → main is ahead of / equal to it
+            rel="$(gh api "repos/$REPO/compare/$sha...main" --jq .status)" || fail "cannot compare $sha with main"
+            case "$rel" in
+              ahead|identical) ;;
+              *) fail "commit $sha is not on main (compare status: $rel)" ;;
+            esac
+            # Only CI of the push to main counts — a pull_request-event run can have
+            # the same head SHA without having tested what is on main.
+            ok="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&status=success&per_page=1" --jq .total_count)"
+            [ "${ok:-0}" -ge 1 ] || fail "no successful CI run (push to main) for $sha — run CI on it first"
+            mode=manual
+          else
+            sha="$CI_SHA"
+            mode=auto
+          fi
+
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected commit id"
+
+          if [ "$mode" = auto ]; then
+            # CI runs can finish out of order. If CI already succeeded for a NEWER
+            # commit of main, that run's own Deploy run owns the rollout: stand
+            # down, so this older commit can neither replace it in the pending
+            # slot of the `deploy-production` group nor ask for a second approval.
+            # (deploy.sh on the box refuses to go backwards as well.)
+            newer=""
+            runs="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20" \
+              --jq '.workflow_runs[].head_sha')" || runs=""
+            n=0
+            for other in $runs; do
+              # newest first: everything after our own run is older than it
+              [ "$other" != "$sha" ] || break
+              [[ "$other" =~ ^[0-9a-f]{40}$ ]] || continue
+              n=$((n + 1))
+              [ "$n" -le 10 ] || break
+              # base=sha head=other → "ahead" means `other` contains sha plus more
+              rel="$(gh api "repos/$REPO/compare/$sha...$other" --jq .status 2>/dev/null)" || rel=""
+              if [ "$rel" = "ahead" ]; then newer="$other"; break; fi
+            done
+            if [ -n "$newer" ]; then
+              echo "::notice title=Deploy superseded::CI already succeeded for the newer commit $newer on main; $sha is not deployed by this run."
+              {
+                echo "### Deploy superseded"
+                echo "CI already succeeded for the newer commit \`$newer\` — its Deploy run rolls out main. \`$sha\` is not deployed separately."
+              } >> "$GITHUB_STEP_SUMMARY"
+              out deploy false
+              exit 0
+            fi
+          fi
+
+          out deploy true; out mode "$mode"; out sha "$sha"
+          {
+            echo "### Deploying \`$sha\` ($mode)"
+            if [ -n "$CI_URL" ]; then echo "CI run: $CI_URL"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: deploy (production)
+    needs: preflight
+    if: needs.preflight.outputs.deploy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # One deploy at a time. A running deploy is never cancelled; GitHub keeps at
+    # most ONE pending run per group and a newer one replaces it ("newest pending
+    # wins" — what we want: the replaced run was an older commit, see preflight).
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    # ⚠️ Manual approval: add "Required reviewers" to this environment
+    # (Settings → Environments → production) — then every deploy waits for a human.
+    environment:
+      name: production
+      url: ${{ vars.CONSOLE_DOMAIN && format('https://{0}', vars.CONSOLE_DOMAIN) || '' }}
+    permissions: {}
+    env:
+      MODE: ${{ needs.preflight.outputs.mode }}
+      SHA: ${{ needs.preflight.outputs.sha }}
+      CONSOLE_DOMAIN: ${{ vars.CONSOLE_DOMAIN }}
+      REMOTE_DEPLOY: /opt/console/app/scripts/deploy.sh
+    steps:
+      - name: Check deploy configuration
         env:
           HOST: ${{ secrets.DEPLOY_HOST }}
-          USER: ${{ secrets.DEPLOY_USER }}
+          SSH_USER: ${{ secrets.DEPLOY_USER }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          missing=""
+          [ -n "$HOST" ] || missing="$missing DEPLOY_HOST"
+          [ -n "$SSH_USER" ] || missing="$missing DEPLOY_USER"
+          [ -n "$KEY" ] || missing="$missing DEPLOY_SSH_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error title=Deploy is enabled but not configured::DEPLOY_ENABLED is 'true' but these secrets are empty:$missing. Set them (repository or 'production' environment secrets) or set DEPLOY_ENABLED to 'false'. See docs/PRODUCTION_CHECKLIST.md."
+            exit 1
+          fi
+          if [ "$MODE" != "rollback" ] && ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit id from preflight"
+            exit 1
+          fi
+
+      - name: Configure SSH
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_USER }}
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          umask 077
+          mkdir -p ~/.ssh
           printf '%s\n' "$KEY" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
-          OPTS="-o ConnectTimeout=15"
           if [ -n "$KNOWN_HOSTS" ]; then
             printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+            strict=yes
           else
-            OPTS="$OPTS -o StrictHostKeyChecking=accept-new"
+            echo "::warning title=Host key not pinned::DEPLOY_KNOWN_HOSTS is empty — trusting the server's host key on first use. Set it to the output of: ssh-keyscan -t ed25519 <host>"
+            strict=accept-new
           fi
-          # deploy.sh (in the repo, installed by the Terraform cloud-init) does:
-          # git pull + docker compose up -d --build + health wait.
-          ssh -i ~/.ssh/id_deploy $OPTS "$USER@$HOST" \
-            '/opt/console/app/scripts/deploy.sh'
+          {
+            echo "Host console"
+            echo "  HostName $HOST"
+            echo "  User $SSH_USER"
+            echo "  IdentityFile ~/.ssh/id_deploy"
+            echo "  IdentitiesOnly yes"
+            echo "  BatchMode yes"
+            echo "  StrictHostKeyChecking $strict"
+            echo "  ConnectTimeout 15"
+            echo "  ServerAliveInterval 30"
+            echo "  ServerAliveCountMax 6"
+          } > ~/.ssh/config
+
+      # A failed connection here means we never reached the box: nothing changed.
+      # (ssh exits 255 for its own failures. Without this probe a 255 from the
+      # deploy call below could mean either "never connected" or "connection lost
+      # half-way through".)
+      - name: Check the server is reachable
+        id: probe
+        run: |
+          rc=0
+          ssh console true || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Could not reach the server::SSH to the deploy host failed before anything was run (exit $rc: network, host key or key rejected). Production was not touched."
+            exit 1
+          fi
+
+      - name: Deploy over SSH
+        id: deploy
+        run: |
+          set -euo pipefail
+          # deploy.sh (in the repo; the box runs its own checked-out copy) does:
+          # fetch → reset to the commit → build → up → wait for the container
+          # healthcheck, and records the previous commit for --rollback.
+          # MODE/SHA come from preflight (validated there and above) — never from
+          # free-form event text.
+          case "$MODE" in
+            rollback) remote="$REMOTE_DEPLOY --rollback" ;;
+            manual)   remote="$REMOTE_DEPLOY --ref $SHA --allow-downgrade" ;;
+            *)        remote="$REMOTE_DEPLOY --ref $SHA" ;;
+          esac
+          rc=0
+          # shellcheck disable=SC2029  # expanding on the client side is the point
+          ssh console "$remote" || rc=$?
+          # deploy.sh exit codes: see the header of scripts/deploy.sh.
+          case "$rc" in
+            0) state=ok ;;
+            3)
+              state=untouched
+              echo "::error title=Deploy refused — production untouched::deploy.sh stopped before changing anything (exit 3: configuration, git fetch, or the commit is not deployable — see the log above). Production still runs the previous release; no rollback was needed or attempted."
+              ;;
+            4)
+              state=locked
+              echo "::error title=Another deploy is in progress::deploy.sh on the server is already running (someone deploying over SSH?). This run changed nothing and did not roll anything back. Re-run it when the other deploy has finished."
+              ;;
+            255)
+              state=unknown
+              echo "::error title=Connection lost during the deploy::The server was reachable, but the SSH session ended abnormally while deploy.sh was running. The state of production is UNKNOWN until the next step has looked at it — check the console."
+              ;;
+            *)
+              state=failed
+              echo "::error title=Deploy failed::deploy.sh failed after it started changing the release (exit $rc)."
+              ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
+      - name: Smoke check (public health URL)
+        id: smoke
+        run: |
+          set -euo pipefail
+          if [ -z "$CONSOLE_DOMAIN" ]; then
+            echo "::warning title=Smoke check skipped::Repository variable CONSOLE_DOMAIN is not set, so the public URL was not probed (the container healthcheck on the box did pass)."
+            exit 0
+          fi
+          [[ "$CONSOLE_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::CONSOLE_DOMAIN is not a hostname"; exit 1; }
+          url="https://$CONSOLE_DOMAIN/_stcore/health"
+          # Through Caddy + TLS, as a user's browser would: up to ~2 min.
+          body="$(curl -fsS --retry 12 --retry-delay 10 --retry-all-errors --max-time 10 "$url")" || {
+            echo "::error title=Smoke check failed::$url did not answer after the deploy"
+            exit 1
+          }
+          if [ "$body" != "ok" ]; then
+            echo "::error title=Smoke check failed::$url answered, but not with 'ok'"
+            exit 1
+          fi
+          echo "smoke: $url → ok"
+
+      # Rolls back only when (a) deploy.sh did not report "nothing changed" and
+      # (b) the box really is on the commit this run tried to deploy. Without (b) a
+      # run that changed nothing (refused, superseded, lost its connection early)
+      # would reset a healthy production to the release before it.
+      # tests/test_deploy_sh.py runs this script against a fake box — it must stay
+      # free of ${{ }} expressions.
+      - name: Roll back (deploy or smoke check failed)
+        id: rollback
+        if: >-
+          failure() && env.MODE != 'rollback' &&
+          ((steps.deploy.conclusion == 'failure' &&
+            steps.deploy.outputs.state != 'untouched' &&
+            steps.deploy.outputs.state != 'locked') ||
+           steps.smoke.conclusion == 'failure')
+        run: |
+          # The runner starts this with `bash -e`: every command that may fail is
+          # written as `cmd || rc=$?` so the explanation below is always printed.
+          set -uo pipefail
+          result() { echo "result=$1" >> "$GITHUB_OUTPUT"; }
+
+          # 1. What is the box running right now?
+          rc=0
+          # shellcheck disable=SC2029  # expanding on the client side is the point
+          status="$(ssh console "$REMOTE_DEPLOY --status")" || rc=$?
+          current="$(sed -n 's/^current:[[:space:]]*//p' <<<"$status" | head -n 1)"
+          if [ "$rc" -ne 0 ] || ! [[ "$current" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=STATE OF PRODUCTION UNKNOWN::The deploy failed and the server could not be asked what it is running (deploy.sh --status: exit $rc). No rollback was attempted — check the console and follow docs/RUNBOOK.md → 'Rollback'."
+            result unknown
+            exit 1
+          fi
+          echo "server is on $current; this run tried to deploy $SHA"
+          if [ "$current" != "$SHA" ]; then
+            echo "::error title=No rollback — production is not on this run's commit::The server runs $current, not $SHA, so this run did not change the release and there is nothing of its own to roll back. If the console is unhealthy the cause is not this commit — see docs/RUNBOOK.md."
+            result not-on-this-commit
+            exit 1
+          fi
+
+          # 2. It is on our commit and that commit failed: go back.
+          echo "::group::deploy.sh --rollback"
+          rc=0
+          # shellcheck disable=SC2029  # expanding on the client side is the point
+          ssh console "$REMOTE_DEPLOY --rollback" || rc=$?
+          echo "::endgroup::"
+          case "$rc" in
+            0) ;;
+            3)
+              echo "::error title=NO ROLLBACK POSSIBLE::The server is on the failed commit $SHA and deploy.sh has no previous release to return to (exit 3) — production may be down. Follow docs/RUNBOOK.md → 'Rollback'."
+              result failed
+              exit 1
+              ;;
+            4)
+              echo "::error title=Rollback not performed — another deploy is running::deploy.sh on the server holds the deploy lock (a deploy over SSH, or this run's own deploy still going after a lost connection). Nothing was rolled back; the server is on $SHA. Check it when that deploy has finished (docs/RUNBOOK.md → 'Rollback')."
+              result locked
+              exit 1
+              ;;
+            *)
+              echo "::error title=AUTOMATIC ROLLBACK FAILED::The deploy failed AND rolling back failed (exit $rc) — production may be down. Follow docs/RUNBOOK.md → 'Rollback'."
+              result failed
+              exit 1
+              ;;
+          esac
+          if [ -n "$CONSOLE_DOMAIN" ] && [[ "$CONSOLE_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            body="$(curl -fsS --retry 12 --retry-delay 10 --retry-all-errors --max-time 10 "https://$CONSOLE_DOMAIN/_stcore/health")" || body=""
+            if [ "$body" != "ok" ]; then
+              echo "::error title=ROLLED BACK BUT STILL UNHEALTHY::Rollback ran, but https://$CONSOLE_DOMAIN/_stcore/health still does not answer 'ok'. The problem is probably not the new commit (DNS, TLS, the box itself) — see docs/RUNBOOK.md."
+              result unhealthy
+              exit 1
+            fi
+          fi
+          echo "::error title=Deploy failed — rolled back::The new commit was deployed but failed; production is back on the previous commit and healthy. Fix forward in git; the next green CI on main deploys again."
+          result rolled-back
+
+      - name: Summary
+        if: always()
+        env:
+          PROBE_RESULT: ${{ steps.probe.conclusion }}
+          DEPLOY_RESULT: ${{ steps.deploy.conclusion }}
+          DEPLOY_STATE: ${{ steps.deploy.outputs.state }}
+          SMOKE_RESULT: ${{ steps.smoke.conclusion }}
+          ROLLBACK_RESULT: ${{ steps.rollback.outputs.result }}
+        run: |
+          {
+            echo "### Production deploy"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| mode | $MODE |"
+            echo "| commit | \`${SHA:-previous (rollback)}\` |"
+            echo "| server reachable | ${PROBE_RESULT:-not run} |"
+            echo "| deploy.sh | ${DEPLOY_RESULT:-not run}${DEPLOY_STATE:+ ($DEPLOY_STATE)} |"
+            echo "| public smoke check | ${SMOKE_RESULT:-not run} |"
+            echo "| automatic rollback | ${ROLLBACK_RESULT:-not needed} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the deploy key from the runner
+        if: always()
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/config

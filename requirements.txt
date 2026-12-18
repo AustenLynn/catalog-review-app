@@ -1,10 +1,73 @@
-# Pinned exact (2026-07-13): pyarrow 25.0.0 segfaulted libarrow inside the running
-# console (kernel: "segfault ... in libarrow.so.2500", exit 139 on every dashboard
-# render) — pins match the last known-good image. Bump deliberately, one at a time.
+# EVERY package is pinned exactly — the 7 direct dependencies AND their 38 transitive
+# ones. History: on 2026-07-13 an unpinned rebuild pulled pyarrow 25.0.0, which
+# segfaulted libarrow inside the running console (kernel: "segfault ... in
+# libarrow.so.2500", exit 139 on every dashboard render). Pinning only the direct
+# deps left the same hole open one level down (tornado/protobuf/starlette/... float).
+#
+# This set is the one resolved for Python 3.12 on 2026-12-07 that passes the full
+# unit + integration suite. It has NOT yet served a real browser session as a set:
+# the first deploy built from this file needs the browser-login check below.
+#
+# Rules for changing anything here:
+#   * one package at a time for the native stack (streamlit / pandas / numpy /
+#     pyarrow) — Dependabot is told to leave those alone (.github/dependabot.yml);
+#   * VERIFY WITH A REAL BROWSER LOGIN before merging — AppTest, imports and CI did
+#     not reproduce the pyarrow crash, only a live websocket session did
+#     (docs/RUNBOOK.md → "Dependency bumps");
+#   * to re-resolve the transitive block after bumping a direct pin:
+#       uv pip compile <(sed -n '/^# --- direct/,/^# --- transitive/p' requirements.txt) \
+#          --python-version 3.12 --annotation-style line --no-header
+#     and paste the result (or: fresh 3.12 venv, pip install, pip freeze).
+#
+# No --hash lines on purpose: Dependabot can't maintain hashes in a hand-curated
+# file, and a half-updated hash set fails closed in the middle of an incident fix.
+# pip-audit (Security workflow) covers known-vulnerable versions instead.
+
+# --- direct (imported by the app) ---------------------------------------------
 streamlit==1.58.0
 pandas==3.0.3
 numpy==2.4.6
 pyarrow==24.0.0
-psycopg2-binary>=2.9.0
-requests>=2.31.0
-openpyxl>=3.1.0
+psycopg2-binary==2.9.13
+requests==2.34.2
+openpyxl==3.1.5
+
+# --- transitive (pulled in by the above; "via" = who needs it) ----------------
+altair==6.4.0                       # via streamlit
+anyio==4.16.0                       # via starlette, streamlit
+attrs==26.1.0                       # via jsonschema, referencing
+blinker==1.9.0                      # via streamlit
+cachetools==7.3.6                   # via streamlit
+certifi==2026.11.20                 # via requests
+charset-normalizer==3.5.3           # via requests
+click==8.5.1                        # via streamlit, uvicorn
+et-xmlfile==2.0.0                   # via openpyxl
+gitdb==4.0.12                       # via gitpython
+gitpython==3.2.1                    # via streamlit
+h11==0.16.0                         # via uvicorn
+httptools==0.9.0                    # via streamlit
+idna==3.21                          # via anyio, requests
+itsdangerous==2.2.0                 # via streamlit
+jinja2==3.1.6                       # via altair, pydeck
+jsonschema==4.26.0                  # via altair
+jsonschema-specifications==2025.9.1 # via jsonschema
+markupsafe==3.0.4                   # via jinja2
+narwhals==2.30.0                    # via altair
+packaging==26.4                     # via altair, streamlit
+pillow==12.3.0                      # via streamlit
+protobuf==7.36.2                    # via streamlit
+pydeck==0.9.3                       # via streamlit
+python-dateutil==4.0.0              # via pandas
+python-multipart==0.0.34            # via streamlit
+referencing==0.37.0                 # via jsonschema, jsonschema-specifications
+rpds-py==2026.9.1                   # via jsonschema, referencing
+smmap==5.0.3                        # via gitdb
+starlette==1.10.0                   # via streamlit
+tenacity==9.2.1                     # via streamlit
+toml==0.10.2                        # via streamlit
+typing-extensions==4.16.0           # via altair, anyio, referencing, starlette, streamlit
+tzdata==2026.6                      # via python-dateutil
+urllib3==2.8.0                      # via requests
+uvicorn==0.56.0                     # via streamlit
+watchdog==6.0.0                     # via streamlit
+websockets==17.4                    # via streamlit

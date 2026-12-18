@@ -1,3 +1,5 @@
-# Dev/CI tooling only — the app's runtime deps live in requirements.txt (pinned).
-pytest>=8,<10
-ruff>=0.9,<1
+# Dev/CI tooling only — the app's runtime deps live in requirements.txt.
+# Pinned exactly so a new linter/test-runner release can't turn CI red (or
+# green) on its own; Dependabot proposes bumps (group "dev-tooling").
+pytest==9.2.0
+ruff==0.17.8

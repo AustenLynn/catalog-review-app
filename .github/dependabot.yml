@@ -1,0 +1,69 @@
+# Dependabot — low-noise by design: one grouped PR per ecosystem per month.
+#
+# ⚠️ THE PYARROW LESSON (2026-07-13): an unpinned rebuild pulled pyarrow 25.0.0,
+# which segfaulted libarrow on every real browser session. AppTest, imports and
+# CI did NOT reproduce it — only a live websocket session did. Therefore:
+#
+#   * A green CI on a Python bump PR is NOT enough. Before merging, build the
+#     image from the PR branch, log in with a real browser, and render
+#     Inicio + Descargar datos (docs/RUNBOOK.md → "Dependency bumps").
+#   * The native stack — streamlit / pandas / numpy / pyarrow — is excluded from
+#     routine version bumps below; upgrade those by hand, ONE at a time.
+#     (`ignore` + `update-types` does not suppress *security* updates for them,
+#     if "Dependabot security updates" is enabled in the repo settings.)
+#   * requirements.txt pins transitive packages too. If a grouped bump leaves an
+#     inconsistent set, `pip install` / `pip check` fail in CI — re-resolve as
+#     described in the requirements.txt header instead of forcing it.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    labels: [dependencies, python]
+    commit-message:
+      prefix: deps
+    ignore:
+      - dependency-name: streamlit
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: pandas
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: numpy
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: pyarrow
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+    groups:
+      dev-tooling:            # CI-only: pytest, ruff — safe to merge on green
+        patterns: ["pytest", "ruff"]
+      python-runtime:         # everything the image installs (minor/patch together)
+        patterns: ["*"]
+        exclude-patterns: ["pytest", "ruff"]
+        update-types: [minor, patch]
+      # majors of runtime packages arrive as individual PRs — review each.
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    labels: [dependencies, docker]
+    commit-message:
+      prefix: deps
+    ignore:
+      # The Python minor is pinned in three places that must move together
+      # (Dockerfile, workflows' PYTHON_VERSION, scripts/integration_db.sh).
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    labels: [dependencies, ci]
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]

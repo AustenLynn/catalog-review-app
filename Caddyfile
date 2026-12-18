@@ -3,6 +3,11 @@
 {$CONSOLE_DOMAIN} {
 	encode zstd gzip
 
+	# Access log (JSON on stderr → `docker compose logs caddy`, rotated by the
+	# json-file driver: 3 × 10 MB). Caddy logs no requests without this, which
+	# leaves nothing to look at after a "who hit the login page?" question.
+	log
+
 	# Security headers. NOTE: no Content-Security-Policy on purpose — Streamlit
 	# relies on inline scripts/styles + websockets and a strict CSP breaks it.
 	header {

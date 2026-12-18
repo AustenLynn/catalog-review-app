@@ -21,12 +21,13 @@ if [ ! -x "$VENV/bin/python" ]; then
     fi
 fi
 
-NEED="-r $ROOT/requirements.txt pytest"
-if [ -z "${INTEGRATION_DSN:-}" ]; then NEED="$NEED pgserver"; fi
+# Same pins as the image (requirements.txt) and CI (requirements-dev.txt).
+NEED=(-r "$ROOT/requirements.txt" -r "$ROOT/requirements-dev.txt")
+if [ -z "${INTEGRATION_DSN:-}" ]; then NEED+=("pgserver==0.1.4"); fi
 if command -v uv >/dev/null 2>&1; then
-    uv pip install --quiet --python "$VENV/bin/python" $NEED
+    uv pip install --quiet --python "$VENV/bin/python" "${NEED[@]}"
 else
-    "$VENV/bin/pip" install --quiet $NEED
+    "$VENV/bin/pip" install --quiet "${NEED[@]}"
 fi
 
 exec "$VENV/bin/python" "$ROOT/scripts/_integration_db.py" "$@"

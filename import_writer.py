@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 
-from form_builder import get_conn, _q, _log
+from form_builder import new_conn, _q, _log
 import catalog_resolver as R
 
 
@@ -110,7 +110,10 @@ def commit_batch(spec, resolved, *, force=False):
     dup = set() if force else existing_legacy_ids(hashes)
     rep = {"faenas_nuevas": 0, "ya_existen": 0, "capturas": 0, "mediciones": 0,
            "faenas_error": 0, "errores": []}
-    conn = get_conn()
+    # A private connection: the transaction must not run on the process-wide
+    # shared (autocommit) one — other sessions' statements would join it, and a
+    # failed import would roll *their* changes back too.
+    conn = new_conn()
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
@@ -142,7 +145,8 @@ def commit_batch(spec, resolved, *, force=False):
                     cur.execute("RELEASE SAVEPOINT sp")
                     _log("faena", fid, "importar", {"legacy_id": f["legacy_id"],
                                                     "capturas": len(r["catches"]),
-                                                    "mediciones": len(r.get("mediciones", []))})
+                                                    "mediciones": len(r.get("mediciones", []))},
+                         cur=cur)   # same transaction as the rows it describes
                     rep["faenas_nuevas"] += 1
                 except Exception as e:      # noqa: BLE001
                     cur.execute("ROLLBACK TO SAVEPOINT sp")
@@ -151,5 +155,5 @@ def commit_batch(spec, resolved, *, force=False):
     except Exception:
         conn.rollback(); raise
     finally:
-        conn.autocommit = True
+        conn.close()
     return rep

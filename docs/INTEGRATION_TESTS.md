@@ -9,7 +9,7 @@ way to touch Supabase.
 ## Run them
 
 ```bash
-scripts/integration_db.sh              # whole suite: unit + db  (29 tests)
+scripts/integration_db.sh              # whole suite: unit + db
 scripts/integration_db.sh -k lista     # extra args go to pytest
 ```
 
@@ -33,7 +33,13 @@ Each db file calls `require_db()`, which accepts exactly two things:
    `../Planning/supabase/.env`) containing the **DEV** project ref `pxxqumcvkoltbjubyvod`.
 
 Anything else — prod included — is refused with an assert. No DSN at all → the module
-skips, so plain `pytest -m "not db"` stays green anywhere (21 passed, 8 skipped).
+skips, so plain `pytest -m "not db"` stays green anywhere (db files skipped).
+
+`tests/conftest.py` adds a second, suite-wide belt: it sets `CONSOLE_NO_DOTENV=1`, which
+makes `console_config` / `form_builder` ignore `.env` files altogether. The developer
+`.env` at the repo root points at **prod**; with the flag a test can only reach a
+database through an explicit `DATABASE_URL` in the process environment — i.e. the
+harness above or `require_db()`. Don't remove it.
 
 The db files are script-style on purpose (asserts run at module import); each ends with a
 `test_db_module_ran` sentinel so the pass shows up in pytest's report.

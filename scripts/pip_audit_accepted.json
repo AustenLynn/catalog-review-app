@@ -1,0 +1,11 @@
+{
+  "_comment": "Known-vulnerable pins we deliberately keep, with a reason and an expiry. scripts/pip_audit_gate.py fails the Security workflow for any finding NOT covered here, and for covered ones once `expires` has passed. Keep this list short and honest.",
+  "accepted": [
+    {
+      "package": "pillow",
+      "version": "12.3.0",
+      "expires": "2027-03-31",
+      "reason": "All fixes are in Pillow 13.0.0, but streamlit 1.58.0 requires pillow<13. Clearing this needs a Streamlit upgrade (>=1.68 allows pillow<14), i.e. a native-stack bump that must be verified with a real browser login (docs/RUNBOOK.md → Dependency bumps). Exposure is low meanwhile: the console never decodes user-supplied images (uploads are Excel/CSV only); Pillow is only reachable through Streamlit's own static assets."
+    }
+  ]
+}
